@@ -1,3 +1,8 @@
+using System.Collections.Generic;
+using System.Reflection;
+using AsyncSave.Util;
+using HarmonyLib;
+
 namespace AsyncSave.Snapshot
 {
     /// Allocation-free stand-in for ZoneSystem.PrepareSave's three clones.
@@ -41,6 +46,13 @@ namespace AsyncSave.Snapshot
         /// m_temp*SaveClone fields and NRE inside vanilla's try/catch.
         public static volatile bool Ready;
 
+        /// The method Capture stands in for. Only ever called when another mod has patched it -
+        /// see the global keys in Capture.
+        private static readonly MethodInfo _zonePrepareSave =
+            AccessTools.DeclaredMethod(typeof(ZoneSystem), nameof(ZoneSystem.PrepareSave));
+
+        private static bool _loggedHooked;
+
         /// Main thread, no yields - the copy must be atomic with respect to zone generation.
         public static void Capture(ZoneSystem zs)
         {
@@ -58,13 +70,60 @@ namespace AsyncSave.Snapshot
             locations.Values.CopyTo(Locations, 0);
             LocationCount = locations.Count;
 
-            var keys = zs.m_globalKeys;
+            // Other mods hook ZoneSystem.PrepareSave to put their own global keys into the clone
+            // vanilla is about to write - Path of Valheiman keeps its whole world state in one
+            // such key and never adds it to m_globalKeys. Skipping PrepareSave skips those hooks,
+            // so the key was missing from every async save and only a vanilla-path save (shutdown)
+            // had it: a crash or a kill then loaded the world without it.
+            //
+            // There is no way to run the hooks without running the method, so when something has
+            // patched it - and only then - call it and take the keys from its clone. That costs
+            // vanilla's zone and location clones for this save; an unpatched game keeps the
+            // allocation-free path. Zones and locations still come from the arrays above.
+            HashSet<string> keys = zs.m_globalKeys;
+            bool hooked = PrepareSaveIsPatched();
+            if (hooked)
+            {
+                zs.PrepareSave();
+                keys = zs.m_tempGlobalKeysSaveClone;
+            }
+
             Grow(ref GlobalKeys, keys.Count);
             keys.CopyTo(GlobalKeys, 0);
             GlobalKeyCount = keys.Count;
             Grow(ref FilteredKeys, keys.Count);
 
+            if (hooked)
+            {
+                // ZoneSavePatch writes from our arrays and never reaches the code that clears
+                // these, so drop them here, as ZoneSystem.Save does on its way out. No vanilla
+                // save can be holding them: a sync save aborts the snapshot before it prepares,
+                // and an async one does not start while a save thread is alive.
+                zs.m_tempGeneratedZonesSaveClone = null;
+                zs.m_tempGlobalKeysSaveClone = null;
+                zs.m_tempLocationsSaveClone = null;
+            }
+
             LocationsGenerated = zs.LocationsGenerated;
+        }
+
+        /// Asked on every capture rather than cached: mods patch whenever they load, and one
+        /// lookup per save costs nothing next to the save itself.
+        private static bool PrepareSaveIsPatched()
+        {
+            if (_zonePrepareSave == null) return false;
+            // Spelled out: a bare `Patches` is the AsyncSave.Patches namespace from in here.
+            HarmonyLib.Patches info = Harmony.GetPatchInfo(_zonePrepareSave);
+            bool patched = info != null
+                        && (info.Prefixes.Count > 0 || info.Postfixes.Count > 0
+                         || info.Transpilers.Count > 0 || info.Finalizers.Count > 0);
+            if (patched && !_loggedHooked)
+            {
+                _loggedHooked = true;
+                Log.Info("AsyncSave: ZoneSystem.PrepareSave is patched by another mod; running it during " +
+                         "the zone capture so the global keys it adds are saved.");
+            }
+            return patched;
         }
 
         public static void Reset()
