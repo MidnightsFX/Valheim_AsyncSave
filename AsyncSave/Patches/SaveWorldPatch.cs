@@ -35,7 +35,7 @@ namespace AsyncSave.Patches
     ///  - if it need not complete but the caller asked for sync: downgrade the sync flag so
     ///    vanilla skips its save-thread Join, then take the async branch
     ///  - if snapshot in progress and async arrives: drop the duplicate save
-    ///  - otherwise: transpile the async path to skip all three PrepareSave calls and start
+    ///  - otherwise: transpile the async path to skip all four PrepareSave calls and start
     ///    our coroutine, which performs the equivalent work itself
     [HarmonyPatch(typeof(ZNet), nameof(ZNet.SaveWorld))]
     internal static class SaveWorldPatch
@@ -161,7 +161,7 @@ namespace AsyncSave.Patches
         /// Harmony runs postfixes even when a prefix skipped the original, hence the Ran flag.
         ///
         /// The interval measured here spans the whole of ZNet.SaveWorld, so on the sync path it
-        /// covers vanilla's three PrepareSave calls *and* the save-thread Join - exactly the
+        /// covers vanilla's four PrepareSave calls *and* the save-thread Join - exactly the
         /// stretch the player experiences as a freeze.
         static void Postfix(SaveWorldTiming __state)
         {

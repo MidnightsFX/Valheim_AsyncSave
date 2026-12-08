@@ -519,10 +519,6 @@ namespace AsyncSave.Snapshot
             // capture to the EndSlice below, and that stretch belongs to this phase.
             int reconBlocks = slice.Blocks - reconStartBlocks + 1;
 
-            // Vanilla's ZoneSystem.PrepareSave rehashes every generated zone into a new
-            // HashSet and copies every location instance into a new List - tens of ms and a
-            // multi-megabyte allocation in a single frame. Capture into pooled arrays
-            // instead. Atomic (no yields), same enumeration order, so the bytes match.
             long zoneStartMs = totalStopwatch.ElapsedMilliseconds;
             ZoneSnapshot.Capture(ZoneSystem.instance);
             long zoneMs = totalStopwatch.ElapsedMilliseconds - zoneStartMs;

@@ -15,7 +15,8 @@ unmodified on a dedicated server, a client, or a host, any mix is supported.
 Vanilla's `ZNet.SaveWorld` clones every ZDO in the world into a fresh list, on one frame, and only
 then hands it to the writer thread. AsyncSave replaces that with a coroutine that walks
 `ZDOMan`'s sectors across many frames, serializing each ZDO straight into a reusable buffer, while
-the writer thread waits on it.
+the writer thread waits on it. Other mods' additions to the saved world keys (Path of Valheiman
+keeps its world progress there) are still saved.
 
 ### Character save (anywhere there is a local player)
 

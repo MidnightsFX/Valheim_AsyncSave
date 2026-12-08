@@ -1,3 +1,10 @@
+**0.8.1**
+---
+```
+Background world saves now keep the world data other mods, such as Path of Valheiman, save alongside the game's world keys.
+```
+
+
 **0.8.0**
 ---
 ```
