@@ -15,8 +15,17 @@ unmodified on a dedicated server, a client, or a host, any mix is supported.
 Vanilla's `ZNet.SaveWorld` clones every ZDO in the world into a fresh list, on one frame, and only
 then hands it to the writer thread. AsyncSave replaces that with a coroutine that walks
 `ZDOMan`'s sectors across many frames, serializing each ZDO straight into a reusable buffer, while
-the writer thread waits on it. Other mods' additions to the saved world keys (Path of Valheiman
-keeps its world progress there) are still saved.
+the writer thread waits on it.
+
+Mods that add their own data to the world save as it is prepared (Path of Valheiman, Voxheim,
+Rivers and Lakes, Longship Upgrades) keep working. Their patches on `ZDOMan.PrepareSave`,
+`ZDOExtraData.PrepareSave` and `ZoneSystem.PrepareSave` still run, at the point vanilla runs them,
+around a stand-in body that hands them what vanilla's body would have built: the clone of each
+chunk's ZDOs and the save tables. What they change there is written as they left it, and a mod that
+stops a save stops it as it would without AsyncSave. Their own work in those patches still happens
+on the frame the save is prepared, as it does in vanilla. A mod that rewrites the body of one of those
+methods is the exception: its change does not apply to background saves, and AsyncSave names it in
+the log.
 
 ### Character save (anywhere there is a local player)
 

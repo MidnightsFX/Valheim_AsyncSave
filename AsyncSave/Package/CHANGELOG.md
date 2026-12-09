@@ -1,7 +1,9 @@
-**0.8.1**
+**0.9.0**
 ---
 ```
-Background world saves now keep the world data other mods, such as Path of Valheiman, save alongside the game's world keys.
+Background world saves now keep the data other mods add to the world save
+A mod that stops a world save now stops a background save the same way it would stop the game's own.
+The log names any mod whose change to how the world is saved cannot apply to background saves.
 ```
 
 

@@ -68,9 +68,10 @@ namespace AsyncSave.Patches
             // coarsened this save sees its finer neighbours' versions before any filename is
             // resolved. Doing it inline with the writes would name the first files from a
             // half-updated mapping.
-            for (int slot = 0; slot < chunkCount; ++slot)
+            var order = SnapshotState.SlotsInVanillaOrder();
+            for (int i = 0; i < chunkCount; ++i)
             {
-                mapping.CreateOrUpdate(ranges[slot].Index);
+                mapping.CreateOrUpdate(ranges[order[i]].Index);
             }
 
             var entries = SnapshotState.Entries;
@@ -107,11 +108,19 @@ namespace AsyncSave.Patches
                     break;
                 }
 
-                int kept = CountKept(entries, removes, anyRemoves, range, overflow, overflowStart, overflowEnd);
-
+                int kept;
                 long written;
-                ok = WriteChunk(path + filename, fileSource, entries, removes, anyRemoves, buffer,
-                                range, overflow, overflowStart, overflowEnd, kept, out written);
+                if (range.Override != null)
+                {
+                    kept = range.OverrideCount;
+                    ok = WriteOverride(path + filename, fileSource, range, out written);
+                }
+                else
+                {
+                    kept = CountKept(entries, removes, anyRemoves, range, overflow, overflowStart, overflowEnd);
+                    ok = WriteChunk(path + filename, fileSource, entries, removes, anyRemoves, buffer,
+                                    range, overflow, overflowStart, overflowEnd, kept, out written);
+                }
 
                 mapping.Get(range.Index).m_numZDOs = kept;
                 totalKept += kept;
@@ -197,6 +206,18 @@ namespace AsyncSave.Patches
             run.Flush();
             written = run.Written;
 
+            return save.Finish();
+        }
+
+        private static bool WriteOverride(string fullPath, FileHelpers.FileSource fileSource, ChunkRange range,
+                                          out long written)
+        {
+            var save = SaveFileHelper.CreateZPackageForWriting(fullPath, fileSource);
+            var pkg = save.Pkg;
+            pkg.Write((short)WorldVersion.Current);
+            pkg.Write(range.OverrideCount);
+            pkg.m_writer.Write(range.Override);
+            written = range.Override.Length;
             return save.Finish();
         }
 

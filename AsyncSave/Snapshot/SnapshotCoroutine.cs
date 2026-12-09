@@ -2,8 +2,10 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using System.Threading.Tasks;
 using UnityEngine;
+using AsyncSave.Patches;
 using AsyncSave.Util;
 using SASettings = AsyncSave.Config.Settings;
 using SALogLevel = AsyncSave.Config.LogLevel;
@@ -21,6 +23,11 @@ namespace AsyncSave.Snapshot
     /// allocation per ZDO, dirty or not. Pre-serializing straight from live data is what lets us
     /// skip it, and on a large world it is now the single biggest thing this mod removes from the
     /// main thread.
+    ///
+    /// Mods that save their own data from ZDOMan.PrepareSave or ZDOExtraData.PrepareSave hooks
+    /// still get to: when any are patched in, the walk ends by calling ZDOMan.PrepareSave with both
+    /// bodies swapped for ours (RunPrepareSaveHooks), so the hooks see the prepared save vanilla's
+    /// body would have built, and PreparedSave carries whatever they change into our bytes.
     internal static class SnapshotCoroutine
     {
         private static Coroutine _current;
@@ -40,6 +47,20 @@ namespace AsyncSave.Snapshot
         /// that List for Contains once per ZDO, which is a linear scan inside the hottest loop
         /// of the save; the set has the same membership and answers in one probe.
         private static readonly HashSet<int> _portalPrefabs = new HashSet<int>();
+
+        // Walk state the transpiled ZDOMan.PrepareSave body picks up; see RunPrepareSaveHooks.
+        private static int _hookPortalSlot;
+        private static int _hookSerialized;
+        private static int _hookAddsCursor;
+        private static bool _hookBodyRan;
+        private static Exception _hookBodyError;
+        private static long _hookOwnTicks;
+        private static readonly HashSet<ZoneSystem.ChunkIndex> _hookDirty = new HashSet<ZoneSystem.ChunkIndex>();
+        private static readonly List<ZoneSystem.ChunkIndex> _hookMarked = new List<ZoneSystem.ChunkIndex>();
+
+        /// A PrepareSave hook stopped the final save; RunToCompletion rethrows it out of ZNet.SaveWorld,
+        /// where vanilla would have raised it and where those mods catch it.
+        private static Exception _finalSaveFailure;
 
         /// Start a new snapshot. Returns the Task that SaveWorldThread should wait on.
         public static Task<bool> Start(ZDOMan zdoMan)
@@ -92,6 +113,10 @@ namespace AsyncSave.Snapshot
             // anyway costs nothing and does not depend on that staying true.
             var walk = Guarded(Run(zdoMan, tcs, true), tcs);
             while (walk.MoveNext()) { }
+
+            var failure = _finalSaveFailure;
+            _finalSaveFailure = null;
+            if (failure != null) ExceptionDispatchInfo.Capture(failure).Throw();
         }
 
         /// Runs the walk so that it fails closed.
@@ -317,6 +342,15 @@ namespace AsyncSave.Snapshot
             SnapshotState.EnsureEntryCapacity(expectedZdos);
             if (!unsliced) { slice.EndSlice(); yield return null; slice.BeginSlice(); }
 
+            PreparedSave.Enabled = ZdoPrepareSavePatch.HookedByOthers();
+            if (PreparedSave.Enabled)
+            {
+                foreach (bool _ in PreparedSave.Begin(expectedZdos))
+                {
+                    if (!unsliced) { slice.EndSlice(); yield return null; slice.BeginSlice(); }
+                }
+            }
+
             // 15% over the measured density, so the walk normally never has to add a block. double
             // rather than float: at 48 M ZDOs the product is past where float keeps whole numbers.
             long wantBytes = (long)(expectedZdos * (double)SnapshotState.BytesPerZdoEma * 1.15);
@@ -386,7 +420,7 @@ namespace AsyncSave.Snapshot
             int portalSlot = -1;
             if (writePortalChunk)
             {
-                portalSlot = SnapshotState.BeginChunk(ZoneSystem.ChunkPortal);
+                portalSlot = SnapshotState.BeginPortalChunk();
 
                 scratch.Clear();
                 foreach (var kv in zdoMan.m_portalObjects)
@@ -489,16 +523,16 @@ namespace AsyncSave.Snapshot
             // The list keeps growing while this runs, because a ZDO can migrate during the adds
             // pass itself, so each round takes a fresh high-water mark. Rounds are capped for
             // the same reason the dirty pass caps them.
+            int addsCursor = 0;
             {
                 var pendingAdds = SnapshotState.PendingAdds;
-                int i = 0;
-                for (int round = 0; round < MaxCatchUpRounds && i < pendingAdds.Count; ++round)
+                for (int round = 0; round < MaxCatchUpRounds && addsCursor < pendingAdds.Count; ++round)
                 {
                     int limit = pendingAdds.Count;
-                    while (i < limit)
+                    while (addsCursor < limit)
                     {
-                        i = AppendAddsRange(zdoMan, i, limit, portalSlot, ref slice, ref appendedAdds);
-                        if (i < limit)
+                        addsCursor = AppendAddsRange(zdoMan, addsCursor, limit, portalSlot, ref slice, ref appendedAdds);
+                        if (addsCursor < limit)
                         {
                             slice.EndSlice();
                             yield return null;
@@ -506,7 +540,7 @@ namespace AsyncSave.Snapshot
                         }
                     }
                 }
-                unexaminedAdds = pendingAdds.Count - i;
+                unexaminedAdds = pendingAdds.Count - addsCursor;
             }
 
             // Group the late arrivals by chunk so the write path can merge them with one cursor
@@ -518,6 +552,22 @@ namespace AsyncSave.Snapshot
             // +1 for the block still open here: reconcile's tail runs on through the zone
             // capture to the EndSlice below, and that stretch belongs to this phase.
             int reconBlocks = slice.Blocks - reconStartBlocks + 1;
+
+            // Vanilla's order: ZDOMan's PrepareSave, then the zone system's.
+            long hooksStartMs = totalStopwatch.ElapsedMilliseconds;
+            int reserialized = 0, overridden = 0;
+            if (PreparedSave.Enabled)
+            {
+                var failure = RunPrepareSaveHooks(zdoMan, ref portalSlot, ref serialized, addsCursor,
+                                                  out reserialized, out overridden);
+                if (failure != null)
+                {
+                    StopForHook(zdoMan, tcs, failure, runToCompletion);
+                    yield break;
+                }
+                unexaminedAdds = 0;
+            }
+            long hooksMs = totalStopwatch.ElapsedMilliseconds - hooksStartMs;
 
             long zoneStartMs = totalStopwatch.ElapsedMilliseconds;
             ZoneSnapshot.Capture(ZoneSystem.instance);
@@ -544,6 +594,7 @@ namespace AsyncSave.Snapshot
             // without adding a block. Must happen after the walk, before anything resets the
             // buffer cursor.
             SnapshotState.RecordBytesPerZdo(SnapshotState.Buffer.TotalBytes, serialized);
+            if (PreparedSave.Enabled) PreparedSave.Trim(SnapshotState.EntryCount);
 
 #if DEBUG
             // Must run before the save thread is released - it serializes both ways into
@@ -579,6 +630,7 @@ namespace AsyncSave.Snapshot
                          $"chunkWalk={chunkMs - connMs - presizeMs}ms/{chunkBlocks}blocks " +
                          $"portals={reconStartMs - chunkMs}ms " +
                          $"reconcile+adds={reconMs}ms/{reconBlocks}blocks (mode={reconMode} dirty={dirtyExamined} catchUp={catchUpExamined}) " +
+                         (PreparedSave.Enabled ? $"prepareSaveHooks={hooksMs}ms (ours={_hookOwnTicks * 1000 / Stopwatch.Frequency}ms reserialized={reserialized} overridden={overridden}) " : "") +
                          $"zoneCapture={zoneMs}ms (zones={ZoneSnapshot.ZoneCount} locations={ZoneSnapshot.LocationCount}) " +
                          $"total={totalStopwatch.ElapsedMilliseconds}ms triggerFrame={_triggerFrameMs:0.0}ms " +
                          $"worstBlock={slice.WorstBlockMs:0.00}ms blocks={slice.Blocks} " +
@@ -606,6 +658,217 @@ namespace AsyncSave.Snapshot
                          $"total={totalStopwatch.ElapsedMilliseconds}ms recon={reconMs}ms " +
                          $"blocks={slice.Blocks} worstBlock={slice.WorstBlockMs:0.00}ms");
             }
+        }
+
+        /// Call ZDOMan.PrepareSave, with its body swapped for PrepareSaveBody, so other mods' hooks run
+        /// where vanilla runs them. Returns what a hook threw, which stops this save as it would have
+        /// stopped vanilla's. Throws when our own part fails, which Guarded hands back to vanilla.
+        ///
+        /// Vanilla runs the prefixes before BeginSave, so a chunk they mark lands in dirty slot 0 and is
+        /// written by this save. Ours have been in slot 1 since the walk began, so slot 0 is swapped for
+        /// an empty set over the call: whatever the prefixes mark lands there, and the body adds it.
+        private static Exception RunPrepareSaveHooks(ZDOMan zdoMan, ref int portalSlot, ref int serialized,
+                                                     int addsCursor, out int reserialized, out int overridden)
+        {
+            reserialized = 0;
+            overridden = 0;
+            _hookPortalSlot = portalSlot;
+            _hookSerialized = serialized;
+            _hookAddsCursor = addsCursor;
+            _hookBodyRan = false;
+            _hookBodyError = null;
+            _hookOwnTicks = 0;
+
+            var dirty = zdoMan.m_dirtyChunks;
+            var walked = dirty[0];
+            _hookDirty.Clear();
+            dirty[0] = _hookDirty;
+            var portals = zdoMan.m_dirtyPortalObjects;
+            bool portalsWere = portals[0];
+            portals[0] = false;
+            zdoMan.m_currentSaveState = ZDOMan.SaveState.NotSaving;
+            PreparedSave.MarkLive();
+
+            Exception failure = null;
+            ZdoPrepareSavePatch.Active = true;
+            try
+            {
+                zdoMan.PrepareSave();
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+            finally
+            {
+                ZdoPrepareSavePatch.Active = false;
+                walked.UnionWith(dirty[0]);
+                dirty[0] = walked;
+                portals[0] |= portalsWere;
+                // Stopped before BeginSave: put the state back so the rollback merges slot 1.
+                if (!_hookBodyRan || _hookBodyError != null) zdoMan.m_currentSaveState = ZDOMan.SaveState.CurrentlySaving;
+            }
+
+            portalSlot = _hookPortalSlot;
+            serialized = _hookSerialized;
+
+            if (_hookBodyError != null)
+            {
+                throw new InvalidOperationException("AsyncSave's stand-in for ZDOMan.PrepareSave failed", _hookBodyError);
+            }
+            if (failure != null) return failure;
+            if (!_hookBodyRan)
+            {
+                throw new HookChangedSaveException("another mod's prefix skipped ZDOMan.PrepareSave");
+            }
+
+            long t0 = Stopwatch.GetTimestamp();
+            PreparedSave.FoldBack(zdoMan, out reserialized, out overridden);
+            _hookOwnTicks += Stopwatch.GetTimestamp() - t0;
+            return null;
+        }
+
+        /// The body of ZDOMan.PrepareSave while RunPrepareSaveHooks calls it: catch up with what the
+        /// prefixes did, publish the prepared save, BeginSave, then ZDOExtraData.PrepareSave.
+        public static void PrepareSaveBody(ZDOMan zdoMan)
+        {
+            _hookBodyRan = true;
+            long t0 = Stopwatch.GetTimestamp();
+            try
+            {
+                CatchUpForHooks(zdoMan);
+                PreparedSave.Publish(zdoMan);
+                zdoMan.m_currentSaveState = ZDOMan.SaveState.CurrentlySaving;
+
+                // Vanilla's clones are taken here; what changes after this is the next save's.
+                SnapshotState.InProgress = false;
+            }
+            catch (Exception ex)
+            {
+                _hookBodyError = ex;
+                throw;
+            }
+            _hookOwnTicks += Stopwatch.GetTimestamp() - t0;
+
+            ZDOExtraData.PrepareSave();
+        }
+
+        /// What the prefixes changed, unsliced: chunks they marked, ZDOs they created or changed, and
+        /// extra data they wrote straight into ZDOExtraData's live tables.
+        private static void CatchUpForHooks(ZDOMan zdoMan)
+        {
+            var slice = SliceBudget.Create(0, false, 0f, true);
+            int serialized = _hookSerialized;
+
+            _hookMarked.Clear();
+            foreach (var chunk in _hookDirty)
+            {
+                if (chunk.m_chunkSize == 0) _hookMarked.Add(chunk);
+            }
+            foreach (var finest in _hookMarked)
+            {
+                if (SnapshotState.SlotForChunk(finest) >= 0) continue;
+
+                ZoneSystem.ChunkIndex chunk;
+                if (ChunkPartition.TryGetChunk(finest, out chunk))
+                {
+                    WalkChunkNow(zdoMan, chunk, ref slice, ref serialized);
+                }
+                else if (ChunkPartition.TryGetNewChunk(zdoMan, finest, out chunk))
+                {
+                    WalkChunkNow(zdoMan, chunk, ref slice, ref serialized);
+                    ++SnapshotState.TotalChunkFiles;
+                }
+            }
+
+            if (zdoMan.m_dirtyPortalObjects[0] && _hookPortalSlot < 0 && zdoMan.m_portalObjects.Count > 0)
+            {
+                _hookPortalSlot = SnapshotState.BeginPortalChunk();
+                var scratch = SnapshotState.SectorScratch;
+                scratch.Clear();
+                foreach (var kv in zdoMan.m_portalObjects)
+                {
+                    if (kv.Value != null) scratch.AddRange(kv.Value);
+                }
+                SerializePortalRange(scratch, 0, ref slice, ref serialized);
+                scratch.Clear();
+                SnapshotState.EndChunk(_hookPortalSlot);
+                ++SnapshotState.TotalChunkFiles;
+            }
+
+            int appended = 0;
+            var pendingAdds = SnapshotState.PendingAdds;
+            int cursor = _hookAddsCursor;
+            for (int round = 0; round < MaxCatchUpRounds && cursor < pendingAdds.Count; ++round)
+            {
+                cursor = AppendAddsRange(zdoMan, cursor, pendingAdds.Count, _hookPortalSlot, ref slice, ref appended);
+            }
+
+            int reconciled = 0;
+            var dirty = SnapshotState.PendingDirty;
+            var dirtyScratch = SnapshotState.DirtyScratch;
+            for (int round = 0; round <= MaxCatchUpRounds && dirty.Count > 0; ++round)
+            {
+                dirtyScratch.Clear();
+                dirtyScratch.AddRange(dirty);
+                dirty.Clear();
+                ReconcileDirtyRange(zdoMan, dirtyScratch, 0, ref slice, ref reconciled);
+            }
+            dirtyScratch.Clear();
+
+            var entries = SnapshotState.Entries;
+            var buffer = SnapshotState.Buffer;
+            foreach (int index in PreparedSave.CollectLiveChanges())
+            {
+                var live = zdoMan.GetZDO(entries[index].Uid);
+                if (live != null) RewriteEntry(live, buffer, ref entries[index], index);
+            }
+
+            SnapshotState.Overflow.Sort();
+            _hookSerialized = serialized;
+        }
+
+        /// One more chunk for this save, walked in one go.
+        private static void WalkChunkNow(ZDOMan zdoMan, ZoneSystem.ChunkIndex chunk, ref SliceBudget slice, ref int serialized)
+        {
+            int slot = SnapshotState.BeginChunk(chunk);
+            int x0, y0, span;
+            ChunkPartition.ZoneBounds(chunk, out x0, out y0, out span);
+
+            var scratch = SnapshotState.SectorScratch;
+            var sectors = zdoMan.m_objectsBySector;
+            for (int zy = y0; zy < y0 + span; ++zy)
+            {
+                for (int zx = x0; zx < x0 + span; ++zx)
+                {
+                    var live = sectors[ZoneSystem.SectorToIndex(zx, zy).Sector];
+                    if (live == null || live.Count == 0) continue;
+                    scratch.Clear();
+                    scratch.AddRange(live);
+                    SerializeRange(scratch, 0, ref slice, ref serialized);
+                }
+            }
+            scratch.Clear();
+            SnapshotState.EndChunk(slot);
+        }
+
+        /// A PrepareSave hook threw. Vanilla would have raised it out of ZNet.SaveWorld before starting
+        /// the save thread, so nothing is written: release the parked writer with false and put the
+        /// dirty state back so the next save writes everything this one would have.
+        private static void StopForHook(ZDOMan zdoMan, TaskCompletionSource<bool> tcs, Exception failure, bool runToCompletion)
+        {
+            SnapshotState.InProgress = false;
+            SnapshotState.ReadyForWrite = false;
+            ZoneSnapshot.Reset();
+            zdoMan.m_saveData = null;
+            ZDOExtraData.ClearSave();
+            RollbackSaveState(zdoMan);
+            _current = null;
+            tcs.TrySetResult(false);
+
+            Log.Error($"AsyncSave: another mod stopped this world save from its ZDOMan.PrepareSave hook, as it " +
+                      $"would have stopped the game's own save. {failure}");
+            if (runToCompletion) _finalSaveFailure = failure;
         }
 
         /// How many ZDOs this save will serialize, for presizing the pools.
@@ -704,6 +967,7 @@ namespace AsyncSave.Snapshot
             entries[entryCount].Offset = offset;
             entries[entryCount].Length = length;
             entries[entryCount].DataRevision = live.DataRevision;
+            if (PreparedSave.Enabled) PreparedSave.Fill(entryCount, live);
             ++entryCount;
             return true;
         }
@@ -857,7 +1121,7 @@ namespace AsyncSave.Snapshot
                 var e = entries[idx];
                 if (live.DataRevision == e.DataRevision) continue;
 
-                RewriteEntry(live, buffer, ref e);
+                RewriteEntry(live, buffer, ref e, idx);
                 entries[idx] = e;
                 ++count;
             }
@@ -887,7 +1151,7 @@ namespace AsyncSave.Snapshot
                 if (live == null) continue;
                 if (live.DataRevision == e.DataRevision) continue;
 
-                RewriteEntry(live, buffer, ref e);
+                RewriteEntry(live, buffer, ref e, i);
                 entries[i] = e;
                 ++count;
             }
@@ -902,7 +1166,7 @@ namespace AsyncSave.Snapshot
         /// monotonic within their block, which is what lets the write phase coalesce a whole run
         /// into a single stream write, and stops the buffer's high-water mark from creeping up
         /// over a long session.
-        private static void RewriteEntry(ZDO live, SnapshotBuffer buffer, ref SnapshotEntry e)
+        private static void RewriteEntry(ZDO live, SnapshotBuffer buffer, ref SnapshotEntry e, int index)
         {
             // Rewind onto the record's own slot, rewrite, put the cursor back. This cannot roll to
             // another block: passing e.Length as maxAllowed makes Write refuse before reserving
@@ -927,6 +1191,7 @@ namespace AsyncSave.Snapshot
             }
 
             e.DataRevision = live.DataRevision;
+            if (PreparedSave.Enabled) PreparedSave.Refresh(index, live);
         }
     }
 }

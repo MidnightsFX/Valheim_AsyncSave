@@ -33,6 +33,10 @@ namespace AsyncSave.Snapshot
         public static ChunkRange[] ChunkRanges = new ChunkRange[SeedChunks];
         public static int ChunkCount;
 
+        /// The portal chunk's slot this save, or -1. ZoneSystem.ChunkPortal is also a real chunk's
+        /// index, so the portal chunk is told apart by slot.
+        public static int PortalSlot = -1;
+
         /// Chunk index -> slot in ChunkRanges, for attributing a late arrival to the chunk that
         /// will hold it. A ZDO whose chunk is not in here belongs to a chunk this save is not
         /// writing; ZDOMan has already marked that chunk dirty for the next save, which is
@@ -128,6 +132,7 @@ namespace AsyncSave.Snapshot
             Buffer.Reset();
             EntryCount = 0;
             ChunkCount = 0;
+            PortalSlot = -1;
             TotalChunkFiles = 0;
             SelectedSlot.Clear();
             Overflow.Clear();
@@ -154,8 +159,10 @@ namespace AsyncSave.Snapshot
             EntryCount = 0;
             ChunkRanges = new ChunkRange[SeedChunks];
             ChunkCount = 0;
+            PortalSlot = -1;
             Visited.Release(SeedVisited);
             ZoneSnapshot.ReleasePools();
+            PreparedSave.Release();
 
             SelectedSlot.Clear();
             Overflow.Clear();
@@ -233,14 +240,48 @@ namespace AsyncSave.Snapshot
             ChunkRanges[slot].Index = index;
             ChunkRanges[slot].Start = EntryCount;
             ChunkRanges[slot].Count = 0;
+            ChunkRanges[slot].Override = null;
+            ChunkRanges[slot].OverrideCount = 0;
             SelectedSlot[index] = slot;
             return slot;
+        }
+
+        public static int BeginPortalChunk()
+        {
+            PortalSlot = BeginChunk(ZoneSystem.ChunkPortal);
+            return PortalSlot;
+        }
+
+        private static int[] _vanillaOrder = new int[64];
+        private static long[] _orderKeys = new long[64];
+
+        /// Slots in the order vanilla's GetSaveClonePerChunk lists their chunks: by size, then
+        /// position, the portal chunk last. The walk's order is the same until a PrepareSave hook adds
+        /// a chunk, which is walked after the rest. ChunkSaveMapping writes its index file in the
+        /// order chunks were first registered, so registering in walk order would move that chunk.
+        public static int[] SlotsInVanillaOrder()
+        {
+            if (_vanillaOrder.Length < ChunkCount)
+            {
+                _vanillaOrder = new int[ChunkCount * 2];
+                _orderKeys = new long[ChunkCount * 2];
+            }
+            for (int slot = 0; slot < ChunkCount; ++slot)
+            {
+                var index = ChunkRanges[slot].Index;
+                _orderKeys[slot] = slot == PortalSlot ? long.MaxValue
+                    : ((long)index.m_chunkSize << 32) | (uint)ChunkPartition.SlotOf(index);
+                _vanillaOrder[slot] = slot;
+            }
+            System.Array.Sort(_orderKeys, _vanillaOrder, 0, ChunkCount);
+            return _vanillaOrder;
         }
 
         /// Close the run opened by BeginChunk.
         public static void EndChunk(int slot)
         {
             ChunkRanges[slot].Count = EntryCount - ChunkRanges[slot].Start;
+            if (PreparedSave.Enabled) PreparedSave.ListChunk(slot);
         }
 
         /// Record a late entry against a chunk whose contiguous run is already closed.
@@ -256,7 +297,12 @@ namespace AsyncSave.Snapshot
         /// then progressively coarser, taking the first that this save actually selected.
         public static int SlotForSector(ZoneSystem.SectorIndex sectorIndex)
         {
-            var index = ZoneSystem.GetZonesChunk(sectorIndex);
+            return SlotForChunk(ZoneSystem.GetZonesChunk(sectorIndex));
+        }
+
+        /// SlotForSector from the finest chunk, which is what ZDOMan's dirty set holds for each sector.
+        public static int SlotForChunk(ZoneSystem.ChunkIndex index)
+        {
             int slot;
             if (SelectedSlot.TryGetValue(index, out slot)) return slot;
 
@@ -276,6 +322,9 @@ namespace AsyncSave.Snapshot
         public ZoneSystem.ChunkIndex Index;
         public int Start;
         public int Count;
+        /// The chunk's records as vanilla wrote them, when a PrepareSave hook changed its clone list.
+        public byte[] Override;
+        public int OverrideCount;
     }
 
     /// One serialized ZDO in the snapshot buffer. Struct for zero heap overhead; stored in a

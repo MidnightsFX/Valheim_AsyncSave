@@ -88,6 +88,7 @@ namespace AsyncSave.Snapshot
             ZDOExtraData.s_strings.TryGetValue(uid, out strings);
             ZDOExtraData.s_byteArrays.TryGetValue(uid, out bytes);
             ZDOExtraData.s_connectionsHashData.TryGetValue(uid, out conn);
+            if (PreparedSave.Enabled) PreparedSave.Record(uid, floats, vec3s, quats, ints, longs, strings, bytes, conn);
 
             // Session-only keys are dropped from the save, so every count below is the count of
             // keys that survive the filter. s_sessionOnly is a couple of dozen entries and almost

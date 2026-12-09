@@ -32,6 +32,13 @@ namespace AsyncSave.Snapshot
         private static readonly int[] s_count2 = new int[256];
         private static readonly int[] s_count3 = new int[64];
 
+        // A re-count for TryGetNewChunk, kept apart so the partition the walk used stays intact.
+        private static readonly int[] s_new0 = new int[4096];
+        private static readonly int[] s_new1 = new int[1024];
+        private static readonly int[] s_new2 = new int[256];
+        private static readonly int[] s_new3 = new int[64];
+        private static bool s_recounted;
+
         /// Vanilla's c_MaxNumberOfZDOsPerBiggerChunks: a 2x2 block only collapses if the four
         /// together stay under this.
         private const int MaxZdosPerBiggerChunk = 100000;
@@ -54,13 +61,29 @@ namespace AsyncSave.Snapshot
                                    out int totalChunkFiles, out int selectedZdoCount)
         {
             selected.Clear();
+            s_recounted = false;
 
-            var sectors = zdoMan.m_objectsBySector;
             var count0 = s_count0;
             var count1 = s_count1;
             var count2 = s_count2;
             var count3 = s_count3;
+            Partition(zdoMan, count0, count1, count2, count3);
 
+            totalChunkFiles = NonEmpty(count0) + NonEmpty(count1) + NonEmpty(count2) + NonEmpty(count3);
+
+            var dirty = zdoMan.m_dirtyChunks[0];
+            var mapping = zdoMan.m_chunkSaveMapping;
+            long zdos = 0;
+            zdos += Select(64, 0, count0, dirty, mapping, selected);
+            zdos += Select(32, 1, count1, dirty, mapping, selected);
+            zdos += Select(16, 2, count2, dirty, mapping, selected);
+            zdos += Select(8, 3, count3, dirty, mapping, selected);
+            selectedZdoCount = zdos > int.MaxValue ? int.MaxValue : (int)zdos;
+        }
+
+        private static void Partition(ZDOMan zdoMan, int[] count0, int[] count1, int[] count2, int[] count3)
+        {
+            var sectors = zdoMan.m_objectsBySector;
             System.Array.Clear(count0, 0, count0.Length);
             System.Array.Clear(count1, 0, count1.Length);
             System.Array.Clear(count2, 0, count2.Length);
@@ -89,17 +112,74 @@ namespace AsyncSave.Snapshot
             Coarsen(zdoMan, 64u, 1, count0, count1);
             Coarsen(zdoMan, 32u, 2, count1, count2);
             Coarsen(zdoMan, 16u, 3, count2, count3);
+        }
 
-            totalChunkFiles = NonEmpty(count0) + NonEmpty(count1) + NonEmpty(count2) + NonEmpty(count3);
+        /// The chunk this save's partition puts a finest chunk in, whether or not the save selected it.
+        /// False when its area held no ZDOs when the partition was made.
+        public static bool TryGetChunk(ZoneSystem.ChunkIndex finest, out ZoneSystem.ChunkIndex chunk)
+        {
+            return Find(finest, s_count0, s_count1, s_count2, s_count3, out chunk);
+        }
 
-            var dirty = zdoMan.m_dirtyChunks[0];
-            var mapping = zdoMan.m_chunkSaveMapping;
-            long zdos = 0;
-            zdos += Select(64, 0, count0, dirty, mapping, selected);
-            zdos += Select(32, 1, count1, dirty, mapping, selected);
-            zdos += Select(16, 2, count2, dirty, mapping, selected);
-            zdos += Select(8, 3, count3, dirty, mapping, selected);
-            selectedZdoCount = zdos > int.MaxValue ? int.MaxValue : (int)zdos;
+        /// For a sector whose area was empty when the partition was made, which is where a PrepareSave
+        /// hook's new ZDO can land: the chunk vanilla's partition would give it now. False while the area
+        /// is still empty. Throws when that chunk covers one the walk's partition already has, as vanilla
+        /// would then lay the whole area out differently. Re-counts the sector array once per save.
+        public static bool TryGetNewChunk(ZDOMan zdoMan, ZoneSystem.ChunkIndex finest, out ZoneSystem.ChunkIndex chunk)
+        {
+            if (!s_recounted)
+            {
+                Partition(zdoMan, s_new0, s_new1, s_new2, s_new3);
+                s_recounted = true;
+            }
+            if (!Find(finest, s_new0, s_new1, s_new2, s_new3, out chunk)) return false;
+
+            int span = 1 << chunk.m_chunkSize;
+            int x0 = chunk.Chunk & 0xFF;
+            int y0 = chunk.Chunk >> 8;
+            if (AnyIn(s_count0, 0, x0, y0, span) || AnyIn(s_count1, 1, x0, y0, span)
+                || AnyIn(s_count2, 2, x0, y0, span) || AnyIn(s_count3, 3, x0, y0, span))
+            {
+                throw new HookChangedSaveException("another mod's PrepareSave hook created objects that change how " +
+                                                   "the world is divided into save chunks");
+            }
+            return true;
+        }
+
+        private static bool Find(ZoneSystem.ChunkIndex finest, int[] count0, int[] count1, int[] count2, int[] count3,
+                                 out ZoneSystem.ChunkIndex chunk)
+        {
+            for (byte size = 0; size <= 3; ++size)
+            {
+                chunk = ZoneSystem.ChunkIndexFromIndexAndSize(finest, size);
+                int[] counts = size == 0 ? count0 : size == 1 ? count1 : size == 2 ? count2 : count3;
+                if (counts[SlotOf(chunk)] > 0) return true;
+            }
+            chunk = default(ZoneSystem.ChunkIndex);
+            return false;
+        }
+
+        /// Inverse of Select's index arithmetic: the chunk's x and y are in finest-chunk units.
+        internal static int SlotOf(ZoneSystem.ChunkIndex chunk)
+        {
+            int stride = 1 << chunk.m_chunkSize;
+            int dim = 64 >> chunk.m_chunkSize;
+            return ((chunk.Chunk >> 8) / stride) * dim + (chunk.Chunk & 0xFF) / stride;
+        }
+
+        /// Whether any size-`size` chunk with ZDOs overlaps the square of finest chunks at (x0, y0).
+        private static bool AnyIn(int[] counts, int size, int x0, int y0, int span)
+        {
+            int stride = 1 << size;
+            int dim = 64 >> size;
+            for (int y = y0 / stride; y <= (y0 + span - 1) / stride; ++y)
+            {
+                for (int x = x0 / stride; x <= (x0 + span - 1) / stride; ++x)
+                {
+                    if (counts[y * dim + x] > 0) return true;
+                }
+            }
+            return false;
         }
 
         /// ZDOMan.DecideChunkSize. Collapses 2x2 blocks of `fine` into single slots of `coarse`,
